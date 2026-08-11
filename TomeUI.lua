@@ -115,9 +115,9 @@ local DefaultTheme = {
 	Wax          = Color3.fromRGB(133, 33, 33),
 	Sage         = Color3.fromRGB(80, 104, 68),
 	Shadow       = Color3.fromRGB(18, 11, 7),
-	FontHeader   = Enum.Font.Garamond,
-	FontBody     = Enum.Font.Garamond,
-	FontMono     = Enum.Font.Code,
+	FontHeader   = nil,
+	FontBody     = nil,
+	FontMono     = nil,
 	CornerRadius = UDim.new(0, 8),
 }
 
@@ -1418,6 +1418,196 @@ function TomeUI:LoadRemoteTheme(url, callback)
 	end)
 end
 
+
 TomeUI.Container = Container
+
+--======================================================
+-- INS-ui style compatibility API
+-- Lets existing scripts use TomeUI exactly like:
+-- local UI_Library = loadstring(game:HttpGet(URL))()
+-- local Window = UI_Library:CreateWindow(...)
+-- local Tab = Window:Tab(...)
+-- local Section = Tab:Section(...)
+--======================================================
+local LegacyActiveBook = nil
+local LegacyHttpService = game:GetService("HttpService")
+local LegacyConfigRegistry = {}
+local LegacyConfigIds = {}
+
+local function legacyKeyCode(value)
+    if typeof(value) == "EnumItem" then return value end
+    if type(value) == "string" then
+        local name = (#value == 1) and string.upper(value) or value
+        local ok, result = pcall(function() return Enum.KeyCode[name] end)
+        if ok and result then return result end
+    end
+    return Enum.KeyCode.Unknown
+end
+
+local function legacyConfigId(prefix, kind, text)
+    local base = string.format("%s/%s/%s", tostring(prefix or "UI"), tostring(kind or "Control"), tostring(text or "Unnamed"))
+    LegacyConfigIds[base] = (LegacyConfigIds[base] or 0) + 1
+    return LegacyConfigIds[base] > 1 and (base .. "#" .. LegacyConfigIds[base]) or base
+end
+
+local function legacyRegister(id, getter, setter)
+    LegacyConfigRegistry[id] = {Get = getter, Set = setter}
+end
+
+local function legacyWrap(container, prefix)
+    local legacy = {}
+
+    function legacy:Label(text)
+        local label = container:AddLabel(tostring(text or ""))
+        local h = {Instance = label}
+        function h:SetText(v) label.Text = tostring(v or "") end
+        function h:Set(v) label.Text = tostring(v or "") end
+        function h:Get() return label.Text end
+        return h
+    end
+
+    function legacy:Info(text)
+        return self:Label("<b>" .. tostring(text or "") .. "</b>")
+    end
+
+    function legacy:Divider(title)
+        if title and tostring(title) ~= "" then
+            container:AddLabel("<b>" .. tostring(title) .. "</b>", {TextSize = 14})
+        end
+        return container:AddDivider()
+    end
+
+    function legacy:Button(text, callback)
+        return container:AddButton({Text = tostring(text or "Button"), Callback = callback})
+    end
+
+    function legacy:Toggle(text, default, callback)
+        local inner = container:AddToggle({Text = tostring(text or "Toggle"), Default = default == true, Callback = callback})
+        local h = {}
+        local cid = legacyConfigId(prefix, "Toggle", text)
+        function h:Set(v) inner:Set(v == true) end
+        function h:Get() return inner:Get() end
+        function h:AddKeybind(key, mode)
+            local kh
+            local kid = legacyConfigId(prefix, "Keybind", text)
+            kh = container:AddKeybind({
+                Text = tostring(text or "Toggle") .. " Keybind",
+                Default = legacyKeyCode(key),
+                Callback = function(_, event)
+                    if event == "pressed" then
+                        local state = not h:Get()
+                        h:Set(state)
+                        if callback then task.spawn(callback, state) end
+                    end
+                end,
+            })
+            legacyRegister(kid,
+                function() local k = kh:Get(); return k and k.Name or "Unknown" end,
+                function(v) kh:Set(legacyKeyCode(v)) end)
+            return h
+        end
+        legacyRegister(cid, function() return h:Get() end, function(v)
+            h:Set(v == true)
+            if callback then task.spawn(callback, v == true) end
+        end)
+        return h
+    end
+
+    function legacy:Slider(text, default, increment, minValue, maxValue, suffix, callback)
+        local inner = container:AddSlider({
+            Text = tostring(text or "Slider"), Min = minValue or 0, Max = maxValue or 100,
+            Default = default or minValue or 0, Increment = increment or 1, Suffix = suffix or "", Callback = callback,
+        })
+        local h = {}
+        local cid = legacyConfigId(prefix, "Slider", text)
+        function h:Set(v) inner:Set(v) end
+        function h:Get() return inner:Get() end
+        legacyRegister(cid, function() return h:Get() end, function(v) h:Set(v); if callback then task.spawn(callback, h:Get()) end end)
+        return h
+    end
+
+    function legacy:Dropdown(text, default, options, multi, callback)
+        local selectedDefault = type(default) == "table" and default[1] or default
+        local inner = container:AddDropdown({
+            Text = tostring(text or "Dropdown"), Options = options or {}, Default = selectedDefault,
+            Callback = function(v) if callback then task.spawn(callback, {v}) end end,
+        })
+        local h = {}
+        local cid = legacyConfigId(prefix, "Dropdown", text)
+        function h:Set(v)
+            local selected = type(v) == "table" and v[1] or v
+            inner:Set(selected)
+            if callback then task.spawn(callback, {selected}) end
+        end
+        function h:Get() return {inner:Get()} end
+        function h:Refresh(v) inner:Refresh(v or {}) end
+        legacyRegister(cid, function() return inner:Get() end, function(v) h:Set(v) end)
+        return h
+    end
+
+    return legacy
+end
+
+function TomeUI:CreateWindow(options)
+    options = options or {}
+    local width, height = 860, 560
+    if options.size and typeof(options.size) == "Vector2" then
+        width, height = math.max(options.size.X, 860), math.max(options.size.Y, 560)
+    end
+    LegacyActiveBook = TomeUI.new({
+        Title = options.title or options.Title or "TomeUI",
+        Subtitle = options.subtitle or options.Subtitle or "",
+        Name = "TomeUI_Legacy",
+        Size = UDim2.new(0, width, 0, height),
+        ToggleKey = Enum.KeyCode.RightControl,
+    })
+    local window = {}
+    function window:Tab(name, icon)
+        local chapter = LegacyActiveBook:AddChapter(tostring(name or "Tab"))
+        local page = chapter:AddPage("Overview")
+        local tab = {}
+        function tab:Section(title, side)
+            return legacyWrap(page:AddSection(tostring(title or "Section")), tostring(name) .. "/" .. tostring(title))
+        end
+        return tab
+    end
+    return window
+end
+
+function TomeUI:Notify(title, text, duration)
+    if LegacyActiveBook then
+        return LegacyActiveBook:Notify(tostring(title or "Notice"), tostring(text or ""), duration or 4)
+    end
+    warn(string.format("[%s] %s", tostring(title or "Notice"), tostring(text or "")))
+end
+
+local function legacyConfigPath(name)
+    return "TomeUI_" .. tostring(name or "default"):gsub("[^%w_%-]", "_") .. ".json"
+end
+
+function TomeUI:SaveConfig(name)
+    if type(writefile) ~= "function" then return false end
+    local data = {}
+    for id, control in pairs(LegacyConfigRegistry) do
+        local ok, value = pcall(control.Get)
+        if ok then data[id] = value end
+    end
+    local ok, encoded = pcall(function() return LegacyHttpService:JSONEncode(data) end)
+    if not ok then return false end
+    return pcall(writefile, legacyConfigPath(name), encoded)
+end
+
+function TomeUI:LoadConfig(name)
+    if type(readfile) ~= "function" then return false end
+    local ok, body = pcall(readfile, legacyConfigPath(name))
+    if not ok then return false end
+    local decodedOk, data = pcall(function() return LegacyHttpService:JSONDecode(body) end)
+    if not decodedOk or type(data) ~= "table" then return false end
+    for id, value in pairs(data) do
+        local control = LegacyConfigRegistry[id]
+        if control then pcall(control.Set, value) end
+    end
+    return true
+end
 
 return TomeUI
